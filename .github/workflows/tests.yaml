@@ -78,17 +78,17 @@ jobs:
 
       - name: Start REST API
         run: |
-          nohup dotnet MovieApi/bin/Release/net10.0/MovieApi.dll --urls http://localhost:500 > /tmp/movie-api.log 2>&1 < /dev/null &
+          nohup dotnet MovieApi/bin/Release/net10.0/MovieApi.dll --urls http://localhost:5000 > /tmp/movie-api.log 2>&1 < /dev/null &
           echo $! > /tmp/movie-api.pid
 
           for attempt in $(seq 1 30); do
-            if curl --fail --silent http://localhost:500/api/health/db > /dev/null; then
+            if curl --fail --silent http://localhost:5000/api/health/db > /dev/null; then
               break
             fi
             sleep 2
           done
 
-          if ! curl --fail --silent http://localhost:500/api/health/db > /dev/null; then
+          if ! curl --fail --silent http://localhost:5000/api/health/db > /dev/null; then
             cat /tmp/movie-api.log
             exit 1
           fi
@@ -97,7 +97,7 @@ jobs:
         run: |
           newman run .github/workflows/postman/MovieApi.postman_collection.json \
             --environment .github/workflows/postman/MovieApiEnv.postman_environment.json \
-            --env-var "Base_URL=http://localhost:500"
+            --env-var "Base_URL=http://localhost:5000"
 
       - name: Stop REST API
         if: always()
