@@ -9,13 +9,17 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  dotnet-tests:
+    name: .NET unit and integration tests
     runs-on: ubuntu-latest
     services:
       mysql:
         image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: root_password
+          MYSQL_DATABASE: movie_api_test
+          MYSQL_USER: movie_test_user
+          MYSQL_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
         ports:
           - 3306:3306
         options: >-
@@ -23,11 +27,9 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
-
     env:
-      MOVIE_API_TEST_CONNECTION_STRING: "Server=127.0.0.1;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=test_password"
-      ConnectionStrings__MovieDatabase: "Server=127.0.0.1;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=test_password"
-
+      MOVIE_API_TEST_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
+      MOVIE_API_TEST_CONNECTION_STRING: "Server=localhost;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=${{ secrets.MOVIE_API_TEST_PASSWORD }};"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -37,41 +39,59 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Create integration test database
-        run: |
-          mysql --host=127.0.0.1 --user=root --password=root_password <<'SQL'
-          CREATE DATABASE movie_api_test;
-          CREATE USER 'movie_test_user'@'%' IDENTIFIED BY 'test_password';
-          GRANT ALL PRIVILEGES ON movie_api_test.* TO 'movie_test_user'@'%';
-
-          USE movie_api_test;
-          CREATE TABLE movies (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            title VARCHAR(200) NOT NULL,
-            director VARCHAR(150) NOT NULL,
-            release_year INT NOT NULL,
-            CONSTRAINT chk_release_year CHECK (release_year >= 1888)
-          );
-          CREATE TABLE users (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            username VARCHAR(255) NOT NULL UNIQUE,
-            password_hash VARCHAR(255) NOT NULL
-          );
-          SQL
+      - name: Initialize test database
+        run: mysql --host=127.0.0.1 --user=movie_test_user --password="$MOVIE_API_TEST_PASSWORD" movie_api_test < .github/database/init.sql
 
       - name: Restore dependencies
         run: dotnet restore MovieApi.slnx
 
-      - name: Build
-        run: dotnet build MovieApi.slnx --configuration Release --no-restore
+      - name: Run unit and integration tests
+        run: dotnet test MovieApi.slnx --configuration Release --no-restore
 
-      - name: Test
-        run: dotnet test MovieApi.slnx --configuration Release --no-build --no-restore
+  postman-tests:
+    name: Postman API tests
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root_password
+          MYSQL_DATABASE: movie_api_test
+          MYSQL_USER: movie_test_user
+          MYSQL_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --user=root --password=root_password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      MOVIE_API_TEST_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
+      MOVIE_API_TEST_CONNECTION_STRING: "Server=localhost;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=${{ secrets.MOVIE_API_TEST_PASSWORD }};"
+      ConnectionStrings__MovieDatabase: "Server=localhost;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=${{ secrets.MOVIE_API_TEST_PASSWORD }};"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
+
+      - name: Initialize test database
+        run: mysql --host=127.0.0.1 --user=movie_test_user --password="$MOVIE_API_TEST_PASSWORD" movie_api_test < .github/database/init.sql
+
+      - name: Restore dependencies
+        run: dotnet restore MovieApi.slnx
+
+      - name: Build API
+        run: dotnet build MovieApi/MovieApi.csproj --configuration Release --no-restore
 
       - name: Install Newman
         run: npm install --global newman@6
