@@ -15,12 +15,100 @@ permissions:
 jobs:
 
   # ==============================
+  # Full Git History Secret Scan
+  # ==============================
+
+  secret-scan:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Scan Git history with Gitleaks
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
+
+  # ==============================
+  # NuGet Dependency Vulnerability Scan
+  # ==============================
+
+  dependency-scan:
+    name: NuGet Dependency Scan
+    runs-on: ubuntu-latest
+    needs: secret-scan
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Restore dependencies
+        run: dotnet restore MovieApi.slnx
+
+      - name: Scan dependencies for known vulnerabilities
+        run: |
+          if ! dotnet list MovieApi.slnx package --vulnerable --include-transitive --format json > dependency-report.json; then
+            echo "## NuGet dependency scan" >> "$GITHUB_STEP_SUMMARY"
+            echo "The vulnerability scan could not complete. See this job's logs." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          jq empty dependency-report.json
+          findings=$(jq '[.projects[]?.frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | select((.vulnerabilities // []) | length > 0)] | length' dependency-report.json)
+
+          if [ "$findings" -gt 0 ]; then
+            {
+              echo "## NuGet dependency scan: $findings vulnerable package(s)"
+              echo
+              jq -r '.projects[]?.frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | . as $package | $package.vulnerabilities[]? | "- **\($package.id)** \($package.resolvedVersion): \(.severity) — \(.url)"' dependency-report.json
+              echo
+              echo "See the \`dependency-vulnerability-report\` artifact for the full report."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo "## NuGet dependency scan"
+            echo "Passed: no vulnerable direct or transitive NuGet packages were reported."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload dependency scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-vulnerability-report
+          path: dependency-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ==============================
   # Static Application Security Testing
   # ==============================
 
   codeql-sast:
     name: CodeQL SAST
     runs-on: ubuntu-latest
+    needs: dependency-scan
     timeout-minutes: 15
     permissions:
       actions: read
@@ -82,7 +170,16 @@ jobs:
         run: dotnet restore
 
       - name: Run unit tests
-        run: dotnet test MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-restore
+        run: dotnet test MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-restore --logger "trx;LogFileName=unit-tests.trx" --results-directory TestResults
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: TestResults/**/*.trx
+          if-no-files-found: ignore
+          retention-days: 14
 
 
   # ==============================
@@ -196,11 +293,77 @@ jobs:
         run: |
           newman run .github/workflows/postman/MovieApi.postman_collection.json \
             -e .github/workflows/postman/MovieApiEnv.postman_environment.json \
-            --env-var "Base_URL=http://localhost:5000"
+            --env-var "Base_URL=http://localhost:5000" \
+            --reporters cli,json \
+            --reporter-json-export newman-report.json
+
+      - name: Upload Postman test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postman-test-results
+          path: newman-report.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Print API logs on failure
         if: failure()
         run: |
           if [ -f api.log ]; then
-            cat api.log
+            echo "Last 100 lines of the API log:"
+            tail -n 100 api.log
+          fi
+
+  # ==============================
+  # Run Summary
+  # ==============================
+
+  workflow-summary:
+    name: Workflow Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - secret-scan
+      - dependency-scan
+      - codeql-sast
+      - unit-tests
+      - api-tests
+    env:
+      SECRET_SCAN_RESULT: ${{ needs.secret-scan.result }}
+      DEPENDENCY_SCAN_RESULT: ${{ needs.dependency-scan.result }}
+      SAST_RESULT: ${{ needs.codeql-sast.result }}
+      UNIT_TEST_RESULT: ${{ needs.unit-tests.result }}
+      API_TEST_RESULT: ${{ needs.api-tests.result }}
+    steps:
+      - name: Write run summary
+        run: |
+          {
+            echo "## CI run summary"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Gitleaks full-history scan | $SECRET_SCAN_RESULT |"
+            echo "| NuGet dependency scan | $DEPENDENCY_SCAN_RESULT |"
+            echo "| CodeQL SAST | $SAST_RESULT |"
+            echo "| Unit tests | $UNIT_TEST_RESULT |"
+            echo "| Postman API tests | $API_TEST_RESULT |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$SECRET_SCAN_RESULT" = success ] && \
+             [ "$DEPENDENCY_SCAN_RESULT" = success ] && \
+             [ "$SAST_RESULT" = success ] && \
+             [ "$UNIT_TEST_RESULT" = success ] && \
+             [ "$API_TEST_RESULT" = success ]; then
+            echo "All security checks and tests passed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Follow-up"
+              [ "$SECRET_SCAN_RESULT" = success ] || echo "- Gitleaks: inspect its job summary; rotate any exposed credentials."
+              [ "$DEPENDENCY_SCAN_RESULT" = success ] || echo "- Dependencies: inspect the job summary and \`dependency-vulnerability-report\` artifact."
+              [ "$SAST_RESULT" = success ] || echo "- CodeQL: inspect the SAST job logs and Security tab."
+              [ "$UNIT_TEST_RESULT" = success ] || echo "- Unit tests: inspect the job logs and download \`unit-test-results\`."
+              [ "$API_TEST_RESULT" = success ] || echo "- API tests: inspect the job logs and download \`postman-test-results\`."
+              echo "Jobs skipped by the dependency chain did not run because an earlier gate did not pass."
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
