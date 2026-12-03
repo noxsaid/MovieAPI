@@ -77,10 +77,11 @@ jobs:
 
       - name: Initialize database
         run: |
-          MYSQL_PWD="$MOVIE_API_TEST_PASSWORD" mysql \
-            --host=127.0.0.1 \
-            --user=movie_test_user \
-            movie_api_test < .github/database/init.sql
+          docker exec -i \
+            -e MYSQL_PWD="$MOVIE_API_TEST_PASSWORD" \
+            "${{ job.services.mysql.id }}" \
+            mysql --host=127.0.0.1 --user=movie_test_user movie_api_test \
+            < .github/database/init.sql
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
