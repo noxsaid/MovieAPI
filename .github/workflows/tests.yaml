@@ -1,0 +1,440 @@
+name: .NET CI - Tests
+
+on:
+  push:
+    branches:
+      - dev
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+jobs:
+  # ==============================
+  # Secret Scan (Gitleaks)
+  # ==============================
+
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # scan the whole history, not only the latest commit
+
+      - name: Run Gitleaks
+        id: gitleaks
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" -v "$RUNNER_TEMP:/out" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --redact --verbose --no-banner \
+            --report-format json --report-path /out/gitleaks.json
+
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.gitleaks.outcome }}
+        run: python3 .github/scripts/report.py secrets
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-secrets
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
+
+  # ==============================
+  # Dependency Scan (NuGet Audit)
+  # ==============================
+
+  dependency-scan:
+    name: Dependency Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      # NU1901-1904: vulnerable package (low to critical).
+      # NU1900/1905: no vulnerability data, so the check could not be done.
+      - name: Audit NuGet packages
+        id: audit
+        shell: bash
+        run: dotnet restore -warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905 2>&1 | tee "$RUNNER_TEMP/audit.log"
+
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.audit.outcome }}
+        run: python3 .github/scripts/report.py dependencies
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-dependencies
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
+
+  # ==============================
+  # SAST (CodeQL)
+  # ==============================
+
+  sast:
+    name: SAST (CodeQL)
+    needs: [secret-scan, dependency-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      security-events: write # required to upload results to code scanning
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: csharp
+          build-mode: none
+          queries: security-extended
+
+      - name: Run CodeQL analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:csharp"
+          output: ${{ runner.temp }}/sarif
+
+      # CodeQL itself succeeds even with findings, so fail on any open alert.
+      # Alerts dismissed in the Security tab are not counted.
+      - name: Fail on open alerts
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          alerts=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/code-scanning/alerts?ref=$GITHUB_REF&state=open&tool_name=CodeQL" \
+            --jq '.[] | [.rule.security_severity_level // .rule.severity, .rule.id, "\(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line)", .most_recent_instance.message.text, .html_url] | @tsv')
+
+          echo "$alerts" > "$RUNNER_TEMP/sast-alerts.tsv"
+
+          if [ -n "$alerts" ]; then
+            echo "::error::SAST gate failed: open code scanning alerts"
+            echo "$alerts"
+            exit 1
+          fi
+
+          echo "SAST gate passed: no open alerts"
+
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.gate.outcome }}
+        run: python3 .github/scripts/report.py sast
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-sast
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
+
+  # ==============================
+  # Unit Tests
+  # ==============================
+
+  unit-tests:
+    name: Unit Tests
+    needs: sast
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        id: dotnet
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore NuGet cache
+        id: nuget-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-unit-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-unit-${{ runner.os }}-
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Save NuGet cache
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
+
+      # Exact key only (no restore-keys): any source change means a fresh build.
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+            MovieApi.UnitTests/bin
+            MovieApi.UnitTests/obj
+          key: build-unit-${{ runner.os }}-${{ steps.dotnet.outputs.dotnet-version }}-${{ hashFiles('MovieApi/**', 'MovieApi.UnitTests/**', '!MovieApi/bin/**', '!MovieApi/obj/**', '!MovieApi.UnitTests/bin/**', '!MovieApi.UnitTests/obj/**') }}
+
+      - name: Build
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: dotnet build MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-restore 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Saved right after the build, so a rerun after failing tests can reuse it.
+      - name: Save build cache
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+            MovieApi.UnitTests/bin
+            MovieApi.UnitTests/obj
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+
+      - name: Run unit tests
+        id: unit
+        run: |
+          dotnet test MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-build \
+            --logger "trx;LogFileName=unit.trx" --results-directory "$RUNNER_TEMP" \
+            -- RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.unit.outcome }}
+        run: python3 .github/scripts/report.py unit
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-unit
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
+
+  # ==============================
+  # API Tests
+  # ==============================
+
+  api-tests:
+    name: API Tests
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      mysql:
+        image: mysql:8.4
+
+        env:
+          MYSQL_ROOT_PASSWORD: ${{secrets.MYSQL_PASSWORD}}
+          MYSQL_ROOT_HOST: ${{secrets.MYSQL_HOST}}
+          MYSQL_DATABASE: ${{vars.MYSQL_DATABASE}}
+
+        ports:
+          - 3306:3306
+
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Initialize database
+        run: |
+          docker exec -i ${{ job.services.mysql.id }} \
+            mysql -u ${{ secrets.MYSQL_USER }} -p${{ secrets.MYSQL_PASSWORD }} ${{ vars.MYSQL_DATABASE }} \
+            < .github/database/init.sql
+
+      - name: Setup .NET
+        id: dotnet
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore NuGet cache
+        id: nuget-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-api-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-api-${{ runner.os }}-
+
+      - name: Restore dependencies
+        run: dotnet restore MovieApi/MovieApi.csproj
+
+      - name: Save NuGet cache
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
+
+      # Exact key only (no restore-keys): any source change means a fresh build.
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+          key: build-api-${{ runner.os }}-${{ steps.dotnet.outputs.dotnet-version }}-${{ hashFiles('MovieApi/**', '!MovieApi/bin/**', '!MovieApi/obj/**') }}
+
+      - name: Build
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: dotnet build MovieApi/MovieApi.csproj --no-restore 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Saved right after the build, so a rerun after failing tests can reuse it.
+      - name: Save build cache
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Cache Newman
+        id: newman-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.newman
+          key: newman-6-${{ runner.os }}-node24
+
+      - name: Install Newman
+        if: steps.newman-cache.outputs.cache-hit != 'true'
+        run: npm install -g newman@6 --prefix "$HOME/.newman"
+
+      - name: Add Newman to PATH
+        run: echo "$HOME/.newman/bin" >> "$GITHUB_PATH"
+
+      - name: Start REST API
+        env:
+          ConnectionStrings__MovieDb: "Server=localhost;Port=3306;Database=${{ vars.MYSQL_DATABASE }};User ID=${{ secrets.MYSQL_USER }};Password=${{ secrets.MYSQL_PASSWORD }};"
+        run: |
+          dotnet run --project MovieApi/MovieApi.csproj \
+            --no-build \
+            --no-launch-profile \
+            --urls http://localhost:5000 > "$RUNNER_TEMP/api.log" 2>&1 &
+
+      - name: Wait for REST API
+        run: |
+          for i in {1..30}; do
+            if curl --silent --fail --max-time 2 http://localhost:5000/; then
+              echo "API is ready"
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "API failed to start"
+          cat "$RUNNER_TEMP/api.log"
+          exit 1
+
+      - name: Run Postman tests
+        id: newman
+        run: |
+          newman run .github/postman/MovieApi.postman_collection.json \
+            -e .github/postman/MovieApiEnv.postman_environment.json \
+            --env-var "Base_URL=http://localhost:5000" \
+            --reporters cli,json --reporter-json-export "$RUNNER_TEMP/newman.json"
+
+      - name: Print API logs on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/api.log" ]; then
+            cat "$RUNNER_TEMP/api.log"
+          fi
+
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.newman.outcome }}
+        run: python3 .github/scripts/report.py api
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-api
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
+
+  # ==============================
+  # Overview
+  # ==============================
+
+  overview:
+    name: Overview
+    needs: [secret-scan, dependency-scan, sast, unit-tests, api-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Report
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/report.py overview
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-overview
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report

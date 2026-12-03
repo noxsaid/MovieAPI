@@ -36,7 +36,7 @@ var app = builder.Build();
 app.UseRouting();
 app.UseSession();
 
-app.MapGet("/", () => "Welcome to Movie API!");
+app.MapGet("/", () => "Welcome to Movie API!!");
 
 app.MapGet("/api/health/db", async (
     IConfiguration configuration,
