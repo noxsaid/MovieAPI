@@ -3,7 +3,7 @@ name: .NET CI - Tests
 on:
   push:
     branches:
-      - main
+      - dev
   pull_request:
     branches:
       - main
@@ -16,93 +16,53 @@ permissions:
   contents: read
 
 jobs:
-
   # ==============================
-  # Full Git History Secret Scan
+  # Secret Scan (Gitleaks)
   # ==============================
 
   secret-scan:
     name: Secret Scan
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+
     steps:
-      - name: Checkout full history
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # scan the whole history, not only the latest commit
 
-      - name: Scan full Git history with Gitleaks
+      - name: Run Gitleaks
+        id: gitleaks
         run: |
-          report_dir="$RUNNER_TEMP/gitleaks"
-          mkdir -p "$report_dir"
-
-          set +e
-          docker run --rm \
-            --volume "$GITHUB_WORKSPACE:/repo:ro" \
-            --volume "$report_dir:/reports" \
-            --workdir /repo \
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" -v "$RUNNER_TEMP:/out" \
             ghcr.io/gitleaks/gitleaks:v8.30.1 \
-            git --log-opts=--all \
-              --report-format=json \
-              --report-path=/reports/full-report.json \
-              --redact \
-              /repo > "$report_dir/scanner.log" 2>&1
-          scan_status=$?
-          set -e
+            git /repo --redact --verbose --no-banner \
+            --report-format json --report-path /out/gitleaks.json
 
-          if [ ! -f "$report_dir/full-report.json" ]; then
-            echo "## Gitleaks full-history scan" >> "$GITHUB_STEP_SUMMARY"
-            echo "The scan did not produce a report. See the job logs." >> "$GITHUB_STEP_SUMMARY"
-            if [ -f "$report_dir/scanner.log" ]; then
-              tail -n 30 "$report_dir/scanner.log"
-            fi
-            exit 1
-          fi
-
-          jq '[.[] | {rule: .RuleID, file: .File, line: .StartLine, commit: .Commit, fingerprint: .Fingerprint}]' \
-            "$report_dir/full-report.json" > gitleaks-report.json
-          rm -f "$report_dir/full-report.json"
-
-          findings=$(jq 'length' gitleaks-report.json)
-          if [ "$findings" -gt 0 ]; then
-            echo "Gitleaks found $findings password-like match(es). Values are redacted; review the gitleaks-redacted-report artifact."
-            {
-              echo "## Gitleaks full-history scan: $findings finding(s)"
-              echo
-              echo "Findings are redacted. Review the report artifact for rule, file, line, and commit metadata."
-              echo "Treat any detected credential as compromised and rotate it."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-          if [ "$scan_status" -ne 0 ]; then
-            echo "## Gitleaks full-history scan" >> "$GITHUB_STEP_SUMMARY"
-            echo "Gitleaks exited with status $scan_status. See the job logs." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-          {
-            echo "## Gitleaks full-history scan"
-            echo "Passed: no secrets were detected in the scanned Git history."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload redacted Gitleaks report
+      - name: Report
         if: always()
-        uses: actions/upload-artifact@v6
+        env:
+          OUTCOME: ${{ steps.gitleaks.outcome }}
+        run: python3 .github/scripts/report.py secrets
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: gitleaks-redacted-report
-          path: gitleaks-report.json
-          if-no-files-found: ignore
-          retention-days: 14
+          name: report-secrets
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
 
   # ==============================
-  # NuGet Dependency Vulnerability Scan
+  # Dependency Scan (NuGet Audit)
   # ==============================
 
   dependency-scan:
     name: Dependency Scan
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -110,70 +70,43 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: "10.0.x"
 
-      - name: Cache NuGet packages
-        uses: actions/cache@v5
-        with:
-          path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
-          restore-keys: |
-            ${{ runner.os }}-nuget-
+      # NU1901-1904: vulnerable package (low to critical).
+      # NU1900/1905: no vulnerability data, so the check could not be done.
+      - name: Audit NuGet packages
+        id: audit
+        shell: bash
+        run: dotnet restore -warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905 2>&1 | tee "$RUNNER_TEMP/audit.log"
 
-      - name: Restore dependencies
-        run: dotnet restore MovieApi.slnx
-
-      - name: Scan dependencies for known vulnerabilities
-        run: |
-          if ! dotnet list MovieApi.slnx package --vulnerable --include-transitive --format json > dependency-report.json; then
-            echo "## NuGet dependency scan" >> "$GITHUB_STEP_SUMMARY"
-            echo "The vulnerability scan could not complete. See this job's logs." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-          jq empty dependency-report.json
-          findings=$(jq '[.projects[]?.frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | select((.vulnerabilities // []) | length > 0)] | length' dependency-report.json)
-
-          if [ "$findings" -gt 0 ]; then
-            {
-              echo "## NuGet dependency scan: $findings vulnerable package(s)"
-              echo
-              jq -r '.projects[]?.frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | . as $package | $package.vulnerabilities[]? | "- **\($package.id)** \($package.resolvedVersion): \(.severity) — \(.url)"' dependency-report.json
-              echo
-              echo "See the \`dependency-vulnerability-report\` artifact for the full report."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-          {
-            echo "## NuGet dependency scan"
-            echo "Passed: no vulnerable direct or transitive NuGet packages were reported."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload dependency scan report
+      - name: Report
         if: always()
-        uses: actions/upload-artifact@v6
+        env:
+          OUTCOME: ${{ steps.audit.outcome }}
+        run: python3 .github/scripts/report.py dependencies
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: dependency-vulnerability-report
-          path: dependency-report.json
-          if-no-files-found: ignore
-          retention-days: 14
+          name: report-dependencies
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
 
   # ==============================
-  # Static Application Security Testing
+  # SAST (CodeQL)
   # ==============================
 
-  codeql-sast:
+  sast:
     name: SAST (CodeQL)
+    needs: [secret-scan, dependency-scan]
     runs-on: ubuntu-latest
-    needs:
-      - secret-scan
-      - dependency-scan
     timeout-minutes: 15
+
     permissions:
-      actions: read
       contents: read
-      security-events: write
+      security-events: write # required to upload results to code scanning
 
     steps:
       - name: Checkout repository
@@ -186,20 +119,47 @@ jobs:
           build-mode: none
           queries: security-extended
 
-      - name: Analyze with CodeQL
+      - name: Run CodeQL analysis
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:csharp"
-          output: codeql-results
+          output: ${{ runner.temp }}/sarif
 
-      - name: Upload CodeQL report
+      # CodeQL itself succeeds even with findings, so fail on any open alert.
+      # Alerts dismissed in the Security tab are not counted.
+      - name: Fail on open alerts
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          alerts=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/code-scanning/alerts?ref=$GITHUB_REF&state=open&tool_name=CodeQL" \
+            --jq '.[] | [.rule.security_severity_level // .rule.severity, .rule.id, "\(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line)", .most_recent_instance.message.text, .html_url] | @tsv')
+
+          echo "$alerts" > "$RUNNER_TEMP/sast-alerts.tsv"
+
+          if [ -n "$alerts" ]; then
+            echo "::error::SAST gate failed: open code scanning alerts"
+            echo "$alerts"
+            exit 1
+          fi
+
+          echo "SAST gate passed: no open alerts"
+
+      - name: Report
         if: always()
-        uses: actions/upload-artifact@v6
+        env:
+          OUTCOME: ${{ steps.gate.outcome }}
+        run: python3 .github/scripts/report.py sast
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: codeql-sarif-results
-          path: codeql-results/**/*.sarif
-          if-no-files-found: ignore
-          retention-days: 14
+          name: report-sast
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
 
   # ==============================
   # Unit Tests
@@ -207,8 +167,8 @@ jobs:
 
   unit-tests:
     name: Unit Tests
+    needs: sast
     runs-on: ubuntu-latest
-    needs: codeql-sast
     timeout-minutes: 10
 
     steps:
@@ -216,41 +176,79 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Setup .NET
+        id: dotnet
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: "10.0.x"
 
-      - name: Cache NuGet packages
-        uses: actions/cache@v5
+      - name: Restore NuGet cache
+        id: nuget-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
-          restore-keys: |
-            ${{ runner.os }}-nuget-
-
-      - name: Cache .NET build outputs
-        uses: actions/cache@v5
-        with:
-          path: |
-            **/bin
-            **/obj
-          key: ${{ runner.os }}-dotnet-build-unit-${{ hashFiles('**/*.cs', '**/*.csproj', '**/*.props', '**/*.targets', '**/*.slnx', '**/appsettings*.json', 'global.json', 'NuGet.config', 'nuget.config') }}
+          key: nuget-unit-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-unit-${{ runner.os }}-
 
       - name: Restore dependencies
         run: dotnet restore
 
-      - name: Run unit tests
-        run: dotnet test MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-restore --logger "trx;LogFileName=unit-tests.trx" --results-directory TestResults
-
-      - name: Upload unit test report
-        if: always()
-        uses: actions/upload-artifact@v6
+      - name: Save NuGet cache
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
         with:
-          name: unit-test-results
-          path: TestResults/**/*.trx
-          if-no-files-found: ignore
-          retention-days: 14
+          path: ~/.nuget/packages
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
 
+      # Exact key only (no restore-keys): any source change means a fresh build.
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+            MovieApi.UnitTests/bin
+            MovieApi.UnitTests/obj
+          key: build-unit-${{ runner.os }}-${{ steps.dotnet.outputs.dotnet-version }}-${{ hashFiles('MovieApi/**', 'MovieApi.UnitTests/**', '!MovieApi/bin/**', '!MovieApi/obj/**', '!MovieApi.UnitTests/bin/**', '!MovieApi.UnitTests/obj/**') }}
+
+      - name: Build
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: dotnet build MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-restore 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Saved right after the build, so a rerun after failing tests can reuse it.
+      - name: Save build cache
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+            MovieApi.UnitTests/bin
+            MovieApi.UnitTests/obj
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+
+      - name: Run unit tests
+        id: unit
+        run: |
+          dotnet test MovieApi.UnitTests/MovieApi.UnitTests.csproj --no-build \
+            --logger "trx;LogFileName=unit.trx" --results-directory "$RUNNER_TEMP" \
+            -- RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.unit.outcome }}
+        run: python3 .github/scripts/report.py unit
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-unit
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
 
   # ==============================
   # API Tests
@@ -258,8 +256,8 @@ jobs:
 
   api-tests:
     name: API Tests
-    runs-on: ubuntu-latest
     needs: unit-tests
+    runs-on: ubuntu-latest
     timeout-minutes: 15
 
     services:
@@ -267,10 +265,9 @@ jobs:
         image: mysql:8.4
 
         env:
-          MYSQL_ROOT_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
-          MYSQL_DATABASE: movie_api_test
-          MYSQL_USER: movie_test_user
-          MYSQL_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
+          MYSQL_ROOT_PASSWORD: ${{secrets.MYSQL_PASSWORD}}
+          MYSQL_ROOT_HOST: ${{secrets.MYSQL_HOST}}
+          MYSQL_DATABASE: ${{vars.MYSQL_DATABASE}}
 
         ports:
           - 3306:3306
@@ -281,68 +278,92 @@ jobs:
           --health-timeout=5s
           --health-retries=20
 
-    env:
-      MOVIE_API_TEST_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
-      ConnectionStrings__MovieDatabase: "Server=127.0.0.1;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=${{ secrets.MOVIE_API_TEST_PASSWORD }};"
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Initialize database
         run: |
-          docker exec -i \
-            -e MYSQL_PWD="$MOVIE_API_TEST_PASSWORD" \
-            "${{ job.services.mysql.id }}" \
-            mysql --host=127.0.0.1 --user=movie_test_user movie_api_test \
+          docker exec -i ${{ job.services.mysql.id }} \
+            mysql -u ${{ secrets.MYSQL_USER }} -p${{ secrets.MYSQL_PASSWORD }} ${{ vars.MYSQL_DATABASE }} \
             < .github/database/init.sql
 
       - name: Setup .NET
+        id: dotnet
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: "10.0.x"
 
-      - name: Cache NuGet packages
-        uses: actions/cache@v5
+      - name: Restore NuGet cache
+        id: nuget-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
-          restore-keys: |
-            ${{ runner.os }}-nuget-
-
-      - name: Cache .NET build outputs
-        uses: actions/cache@v5
-        with:
-          path: |
-            **/bin
-            **/obj
-          key: ${{ runner.os }}-dotnet-build-api-${{ hashFiles('**/*.cs', '**/*.csproj', '**/*.props', '**/*.targets', '**/*.slnx', '**/appsettings*.json', 'global.json', 'NuGet.config', 'nuget.config') }}
+          key: nuget-api-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-api-${{ runner.os }}-
 
       - name: Restore dependencies
         run: dotnet restore MovieApi/MovieApi.csproj
 
+      - name: Save NuGet cache
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
+
+      # Exact key only (no restore-keys): any source change means a fresh build.
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+          key: build-api-${{ runner.os }}-${{ steps.dotnet.outputs.dotnet-version }}-${{ hashFiles('MovieApi/**', '!MovieApi/bin/**', '!MovieApi/obj/**') }}
+
+      - name: Build
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: dotnet build MovieApi/MovieApi.csproj --no-restore 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Saved right after the build, so a rerun after failing tests can reuse it.
+      - name: Save build cache
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            MovieApi/bin
+            MovieApi/obj
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: "24"
 
-      - name: Cache npm packages
-        uses: actions/cache@v5
+      - name: Cache Newman
+        id: newman-cache
+        uses: actions/cache@v6
         with:
-          path: ~/.npm
-          key: ${{ runner.os }}-npm-newman-6
-          restore-keys: |
-            ${{ runner.os }}-npm-
+          path: ~/.newman
+          key: newman-6-${{ runner.os }}-node24
 
       - name: Install Newman
-        run: npm install -g newman@6
+        if: steps.newman-cache.outputs.cache-hit != 'true'
+        run: npm install -g newman@6 --prefix "$HOME/.newman"
+
+      - name: Add Newman to PATH
+        run: echo "$HOME/.newman/bin" >> "$GITHUB_PATH"
 
       - name: Start REST API
+        env:
+          ConnectionStrings__MovieDb: "Server=localhost;Port=3306;Database=${{ vars.MYSQL_DATABASE }};User ID=${{ secrets.MYSQL_USER }};Password=${{ secrets.MYSQL_PASSWORD }};"
         run: |
           dotnet run --project MovieApi/MovieApi.csproj \
-            --no-restore \
+            --no-build \
             --no-launch-profile \
-            --urls http://localhost:5000 > api.log 2>&1 &
+            --urls http://localhost:5000 > "$RUNNER_TEMP/api.log" 2>&1 &
 
       - name: Wait for REST API
         run: |
@@ -356,69 +377,64 @@ jobs:
           done
 
           echo "API failed to start"
-          cat api.log
+          cat "$RUNNER_TEMP/api.log"
           exit 1
 
       - name: Run Postman tests
+        id: newman
         run: |
-          newman run .github/workflows/postman/MovieApi.postman_collection.json \
-            -e .github/workflows/postman/MovieApiEnv.postman_environment.json \
+          newman run .github/postman/MovieApi.postman_collection.json \
+            -e .github/postman/MovieApiEnv.postman_environment.json \
             --env-var "Base_URL=http://localhost:5000" \
-            --reporters cli,json \
-            --reporter-json-export newman-report.json
-
-      - name: Upload Postman test report
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: postman-test-results
-          path: newman-report.json
-          if-no-files-found: ignore
-          retention-days: 14
+            --reporters cli,json --reporter-json-export "$RUNNER_TEMP/newman.json"
 
       - name: Print API logs on failure
         if: failure()
         run: |
-          if [ -f api.log ]; then
-            echo "Last 100 lines of the API log:"
-            tail -n 100 api.log
+          if [ -f "$RUNNER_TEMP/api.log" ]; then
+            cat "$RUNNER_TEMP/api.log"
           fi
 
+      - name: Report
+        if: always()
+        env:
+          OUTCOME: ${{ steps.newman.outcome }}
+        run: python3 .github/scripts/report.py api
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-api
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
+
   # ==============================
-  # Run Summary
+  # Overview
   # ==============================
 
-  workflow-summary:
+  overview:
     name: Overview
-    runs-on: ubuntu-latest
+    needs: [secret-scan, dependency-scan, sast, unit-tests, api-tests]
     if: always()
-    needs: api-tests
-    env:
-      API_TEST_RESULT: ${{ needs.api-tests.result }}
-    steps:
-      - name: Write run summary
-        run: |
-          echo "## CI run overview" >> "$GITHUB_STEP_SUMMARY"
-          echo >> "$GITHUB_STEP_SUMMARY"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
 
-          if [ "$API_TEST_RESULT" = success ]; then
-            {
-              echo "### ✅ All checks passed"
-              echo "Secret Scan and Dependency Scan passed, followed by SAST, Unit Tests, and API Tests."
-            } >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$API_TEST_RESULT" = failure ]; then
-            {
-              echo "### ❌ API Tests failed"
-              echo "The Secret Scan, Dependency Scan, SAST, and Unit Tests gates passed."
-              echo "Review the API Tests logs and download the \`postman-test-results\` artifact."
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            {
-              echo "### ⏭️ API Tests did not run"
-              echo "An earlier security or test gate failed. In the job graph, open the first failed job:"
-              echo "- Secret Scan: review its summary and download \`gitleaks-redacted-report\`; rotate exposed credentials."
-              echo "- Dependency Scan: review its summary and the \`dependency-vulnerability-report\` artifact."
-              echo "- SAST: review CodeQL logs/Security tab or download \`codeql-sarif-results\`."
-              echo "- Unit Tests: review job logs or download \`unit-test-results\`."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Report
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/report.py overview
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-overview
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          overwrite: true # lets a rerun replace the earlier report
