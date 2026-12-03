@@ -53,9 +53,10 @@ jobs:
         image: mysql:8.4
 
         env:
-          MYSQL_ROOT_PASSWORD: ${{secrets.MYSQL_PASSWORD}}
-          MYSQL_ROOT_HOST: "%"
-          MYSQL_DATABASE: ${{vars.ENVIRONMENT.MYSQL_DATABASE}}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
+          MYSQL_DATABASE: movie_api_test
+          MYSQL_USER: movie_test_user
+          MYSQL_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
 
         ports:
           - 3306:3306
@@ -66,15 +67,20 @@ jobs:
           --health-timeout=5s
           --health-retries=20
 
+    env:
+      MOVIE_API_TEST_PASSWORD: ${{ secrets.MOVIE_API_TEST_PASSWORD }}
+      ConnectionStrings__MovieDatabase: "Server=127.0.0.1;Port=3306;Database=movie_api_test;User ID=movie_test_user;Password=${{ secrets.MOVIE_API_TEST_PASSWORD }};"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Initialize database
         run: |
-          docker exec -i ${{ job.services.mysql.id }} \
-            mysql -u root -pkurslosenord movie_api \
-            < .github/database/init.sql
+          MYSQL_PWD="$MOVIE_API_TEST_PASSWORD" mysql \
+            --host=127.0.0.1 \
+            --user=movie_test_user \
+            movie_api_test < .github/database/init.sql
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
@@ -116,8 +122,8 @@ jobs:
 
       - name: Run Postman tests
         run: |
-          newman run .github/postman/MovieApi.postman_collection.json \
-            -e .github/postman/MovieApiEnv.postman_environment.json \
+          newman run .github/workflows/postman/MovieApi.postman_collection.json \
+            -e .github/workflows/postman/MovieApiEnv.postman_environment.json \
             --env-var "Base_URL=http://localhost:5000"
 
       - name: Print API logs on failure
