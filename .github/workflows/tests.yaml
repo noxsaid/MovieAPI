@@ -1,6 +1,9 @@
 name: .NET CI - Tests
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
@@ -28,13 +31,65 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Scan Git history with Gitleaks
-        uses: gitleaks/gitleaks-action@v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: "false"
-          GITLEAKS_ENABLE_SUMMARY: "true"
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
+      - name: Scan full Git history with Gitleaks
+        run: |
+          report_dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$report_dir"
+
+          set +e
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" \
+            --volume "$report_dir:/reports" \
+            --workdir /repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git --log-opts=--all \
+              --report-format=json \
+              --report-path=/reports/full-report.json \
+              --redact \
+              /repo > "$report_dir/scanner.log" 2>&1
+          scan_status=$?
+          set -e
+
+          if [ ! -f "$report_dir/full-report.json" ]; then
+            echo "## Gitleaks full-history scan" >> "$GITHUB_STEP_SUMMARY"
+            echo "The scan did not produce a report. See the job logs." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          jq '[.[] | {rule: .RuleID, file: .File, line: .StartLine, commit: .Commit, fingerprint: .Fingerprint}]' \
+            "$report_dir/full-report.json" > gitleaks-report.json
+          rm -f "$report_dir/full-report.json"
+
+          findings=$(jq 'length' gitleaks-report.json)
+          if [ "$findings" -gt 0 ]; then
+            {
+              echo "## Gitleaks full-history scan: $findings finding(s)"
+              echo
+              echo "Findings are redacted. Review the report artifact for rule, file, line, and commit metadata."
+              echo "Treat any detected credential as compromised and rotate it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$scan_status" -ne 0 ]; then
+            echo "## Gitleaks full-history scan" >> "$GITHUB_STEP_SUMMARY"
+            echo "Gitleaks exited with status $scan_status. See the job logs." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo "## Gitleaks full-history scan"
+            echo "Passed: no secrets were detected in the scanned Git history."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload redacted Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gitleaks-redacted-report
+          path: gitleaks-report.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ==============================
   # NuGet Dependency Vulnerability Scan
@@ -54,7 +109,7 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
@@ -93,7 +148,7 @@ jobs:
 
       - name: Upload dependency scan report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: dependency-vulnerability-report
           path: dependency-report.json
@@ -131,6 +186,16 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:csharp"
+          output: codeql-results
+
+      - name: Upload CodeQL report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: codeql-sarif-results
+          path: codeql-results/**/*.sarif
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ==============================
   # Unit Tests
@@ -152,7 +217,7 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
@@ -160,7 +225,7 @@ jobs:
             ${{ runner.os }}-nuget-
 
       - name: Cache .NET build outputs
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             **/bin
@@ -175,7 +240,7 @@ jobs:
 
       - name: Upload unit test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: unit-test-results
           path: TestResults/**/*.trx
@@ -234,7 +299,7 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json', 'NuGet.config', 'nuget.config', 'Directory.Packages.props') }}
@@ -242,7 +307,7 @@ jobs:
             ${{ runner.os }}-nuget-
 
       - name: Cache .NET build outputs
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             **/bin
@@ -258,7 +323,7 @@ jobs:
           node-version: '24'
 
       - name: Cache npm packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.npm
           key: ${{ runner.os }}-npm-newman-6
@@ -300,7 +365,7 @@ jobs:
 
       - name: Upload Postman test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: postman-test-results
           path: newman-report.json
@@ -347,8 +412,9 @@ jobs:
             {
               echo "### ⏭️ API Tests did not run"
               echo "An earlier security or test gate failed. In the job graph, open the first failed job:"
-              echo "- Secret Scan: review the Gitleaks summary; rotate any exposed credentials."
+              echo "- Secret Scan: review its summary and download \`gitleaks-redacted-report\`; rotate exposed credentials."
               echo "- Dependency Scan: review its summary and the \`dependency-vulnerability-report\` artifact."
-              echo "- SAST or Unit Tests: review that job's logs and reports."
+              echo "- SAST: review CodeQL logs/Security tab or download \`codeql-sarif-results\`."
+              echo "- Unit Tests: review job logs or download \`unit-test-results\`."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
