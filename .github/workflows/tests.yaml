@@ -53,6 +53,9 @@ jobs:
           if [ ! -f "$report_dir/full-report.json" ]; then
             echo "## Gitleaks full-history scan" >> "$GITHUB_STEP_SUMMARY"
             echo "The scan did not produce a report. See the job logs." >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "$report_dir/scanner.log" ]; then
+              tail -n 30 "$report_dir/scanner.log"
+            fi
             exit 1
           fi
 
@@ -62,6 +65,7 @@ jobs:
 
           findings=$(jq 'length' gitleaks-report.json)
           if [ "$findings" -gt 0 ]; then
+            echo "Gitleaks found $findings password-like match(es). Values are redacted; review the gitleaks-redacted-report artifact."
             {
               echo "## Gitleaks full-history scan: $findings finding(s)"
               echo
