@@ -19,7 +19,7 @@ jobs:
   # ==============================
 
   secret-scan:
-    name: Gitleaks Secret Scan
+    name: Secret Scan
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -41,9 +41,8 @@ jobs:
   # ==============================
 
   dependency-scan:
-    name: NuGet Dependency Scan
+    name: Dependency Scan
     runs-on: ubuntu-latest
-    needs: secret-scan
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -106,9 +105,11 @@ jobs:
   # ==============================
 
   codeql-sast:
-    name: CodeQL SAST
+    name: SAST (CodeQL)
     runs-on: ubuntu-latest
-    needs: dependency-scan
+    needs:
+      - secret-scan
+      - dependency-scan
     timeout-minutes: 15
     permissions:
       actions: read
@@ -319,51 +320,35 @@ jobs:
   # ==============================
 
   workflow-summary:
-    name: Workflow Summary
+    name: Overview
     runs-on: ubuntu-latest
     if: always()
-    needs:
-      - secret-scan
-      - dependency-scan
-      - codeql-sast
-      - unit-tests
-      - api-tests
+    needs: api-tests
     env:
-      SECRET_SCAN_RESULT: ${{ needs.secret-scan.result }}
-      DEPENDENCY_SCAN_RESULT: ${{ needs.dependency-scan.result }}
-      SAST_RESULT: ${{ needs.codeql-sast.result }}
-      UNIT_TEST_RESULT: ${{ needs.unit-tests.result }}
       API_TEST_RESULT: ${{ needs.api-tests.result }}
     steps:
       - name: Write run summary
         run: |
-          {
-            echo "## CI run summary"
-            echo
-            echo "| Check | Result |"
-            echo "| --- | --- |"
-            echo "| Gitleaks full-history scan | $SECRET_SCAN_RESULT |"
-            echo "| NuGet dependency scan | $DEPENDENCY_SCAN_RESULT |"
-            echo "| CodeQL SAST | $SAST_RESULT |"
-            echo "| Unit tests | $UNIT_TEST_RESULT |"
-            echo "| Postman API tests | $API_TEST_RESULT |"
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "## CI run overview" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$SECRET_SCAN_RESULT" = success ] && \
-             [ "$DEPENDENCY_SCAN_RESULT" = success ] && \
-             [ "$SAST_RESULT" = success ] && \
-             [ "$UNIT_TEST_RESULT" = success ] && \
-             [ "$API_TEST_RESULT" = success ]; then
-            echo "All security checks and tests passed." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$API_TEST_RESULT" = success ]; then
+            {
+              echo "### ✅ All checks passed"
+              echo "Secret Scan and Dependency Scan passed, followed by SAST, Unit Tests, and API Tests."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$API_TEST_RESULT" = failure ]; then
+            {
+              echo "### ❌ API Tests failed"
+              echo "The Secret Scan, Dependency Scan, SAST, and Unit Tests gates passed."
+              echo "Review the API Tests logs and download the \`postman-test-results\` artifact."
+            } >> "$GITHUB_STEP_SUMMARY"
           else
             {
-              echo "### Follow-up"
-              [ "$SECRET_SCAN_RESULT" = success ] || echo "- Gitleaks: inspect its job summary; rotate any exposed credentials."
-              [ "$DEPENDENCY_SCAN_RESULT" = success ] || echo "- Dependencies: inspect the job summary and \`dependency-vulnerability-report\` artifact."
-              [ "$SAST_RESULT" = success ] || echo "- CodeQL: inspect the SAST job logs and Security tab."
-              [ "$UNIT_TEST_RESULT" = success ] || echo "- Unit tests: inspect the job logs and download \`unit-test-results\`."
-              [ "$API_TEST_RESULT" = success ] || echo "- API tests: inspect the job logs and download \`postman-test-results\`."
-              echo "Jobs skipped by the dependency chain did not run because an earlier gate did not pass."
+              echo "### ⏭️ API Tests did not run"
+              echo "An earlier security or test gate failed. In the job graph, open the first failed job:"
+              echo "- Secret Scan: review the Gitleaks summary; rotate any exposed credentials."
+              echo "- Dependency Scan: review its summary and the \`dependency-vulnerability-report\` artifact."
+              echo "- SAST or Unit Tests: review that job's logs and reports."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
