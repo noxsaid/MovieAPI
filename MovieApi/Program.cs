@@ -35,6 +35,7 @@ var app = builder.Build();
 app.MapGet("/", () => "Hello World!!");
 
 app.MapGet("/test", () => "Jag är en annan endpoint, som ligger på /test");
+app.MapGet("/health", () => Results.Ok()).AllowAnonymous();
 
 app.MapGet("/api/health/db", async (
     IConfiguration configuration,
