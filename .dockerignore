@@ -1,0 +1,12 @@
+**/bin
+**/obj
+**/.idea
+**/.vs
+**/.vscode
+.git
+.github
+.env*
+**/secrets.json
+_old_starter
+MovieApi.UnitTests
+MovieApi.IntegrationTests

@@ -1,8 +1,8 @@
 using Microsoft.AspNetCore.Identity;
-using MovieApi.Endpoints;
 using MovieApi.Models;
 using MovieApi.Repositories;
 using MySqlConnector;
+using MovieApi.Endpoints;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -32,27 +32,28 @@ builder.Services.AddSession(options =>
 
 var app = builder.Build();
 
-// Middleware
-app.UseRouting();
-app.UseSession();
+app.MapGet("/", () => "Hello World!!");
 
-app.MapGet("/", () => "Welcome to Movie API!!");
+app.MapGet("/test", () => "Jag är en annan endpoint, som ligger på /test");
+app.MapGet("/health", () => Results.Ok()).AllowAnonymous();
 
 app.MapGet("/api/health/db", async (
     IConfiguration configuration,
     ILogger<Program> logger) =>
 {
-    string connectionString =
-        configuration.GetConnectionString("MovieDatabase")
-        ?? throw new InvalidOperationException(
-            "Missing database connection string.");
+    string connectionString = configuration.GetConnectionString("MovieDb")
+        ?? throw new InvalidOperationException("Connection string 'MovieDb' is not configured.");
 
     try
     {
-        await using var connection = new MySqlConnection(connectionString);
+        await using var connection =
+            new MySqlConnection(connectionString);
+
         await connection.OpenAsync();
 
-        await using var command = new MySqlCommand("SELECT 1;", connection);
+        await using var command =
+            new MySqlCommand("SELECT 1;", connection);
+
         object? result = await command.ExecuteScalarAsync();
 
         return Results.Ok(new
@@ -72,11 +73,13 @@ app.MapGet("/api/health/db", async (
     }
 });
 
+// Middleware
+app.UseRouting();
+app.UseSession();
+
 // Endpoints
 app.MapMovieEndpoints();
 app.MapUserEndpoints();
 app.MapAuthEndpoints();
 
 app.Run();
-
-public partial class Program { }

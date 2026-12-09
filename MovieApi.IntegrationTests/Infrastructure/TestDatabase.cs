@@ -29,7 +29,7 @@ public class TestDatabase
         return new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ConnectionStrings:MovieDatabase"] = ConnectionString
+                ["ConnectionStrings:MovieDb"] = ConnectionString
             })
             .Build();
     }

@@ -21,7 +21,7 @@ public class MovieApiFactory : WebApplicationFactory<Program>
         {
             configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ConnectionStrings:MovieDatabase"] = _database.ConnectionString
+                ["ConnectionStrings:MovieDb"] = _database.ConnectionString
             });
         });
     }

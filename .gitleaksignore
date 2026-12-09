@@ -1,0 +1,17 @@
+# Old findings from before the database password was rotated (2026-12-03).
+# The values remain in git history and must never be used again.
+2c2ee2716cce1fc581a6f585cc65912ede261d4d:.github/workflows/tests.yml:yaml-literal-password:56
+2c2ee2716cce1fc581a6f585cc65912ede261d4d:.github/workflows/tests.yml:mysql-cli-password:76
+41d5f8259b3e4ce225e66505a57a3c533db54280:MovieApi/Program.cs:connection-string-password:43
+41d5f8259b3e4ce225e66505a57a3c533db54280:MovieApi/Repositories/UserRepository.cs:connection-string-password:12
+41d5f8259b3e4ce225e66505a57a3c533db54280:MovieApi/Repositories/MovieRepository.cs:connection-string-password:13
+ace22faf73ba5ce96114f9288b7db118b348e01e:.github/workflows/tests.yaml:mysql-cli-password:76
+e2acb70935b3b23ea7b5d15a74f1dc36b998d1a9:.github/workflows/tests.yaml:yaml-literal-password:58
+e2acb70935b3b23ea7b5d15a74f1dc36b998d1a9:.github/workflows/tests.yaml:connection-string-password:65
+dd2584a6da177ee3fe098bbe19b49f44eee2478d:.github/workflows/tests.yaml:connection-string-password:22
+dd2584a6da177ee3fe098bbe19b49f44eee2478d:.github/workflows/tests.yaml:connection-string-password:28
+dd2584a6da177ee3fe098bbe19b49f44eee2478d:.github/workflows/tests.yaml:connection-string-password:29
+dd2584a6da177ee3fe098bbe19b49f44eee2478d:.github/workflows/tests.yaml:connection-string-password:42
+dd2584a6da177ee3fe098bbe19b49f44eee2478d:.github/workflows/tests.yaml:yaml-literal-password:18
+badde70f23e0c3b23f111cbb220310c71fd690c1:_old_starter/README.md:connection-string-password:7
+badde70f23e0c3b23f111cbb220310c71fd690c1:_old_starter/Repositories/MovieRepository.cs:connection-string-password:13
