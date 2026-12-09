@@ -1,192 +1,176 @@
+"""Writes a job summary: one line on success, some detail on failure.
+
+Usage: report.py secrets|dependencies|sast|unit|api|overview
+OUTCOME holds the outcome of the step being reported on.
+The summary and the raw tool output are also collected in $RUNNER_TEMP/reports,
+which the workflow uploads as an artifact.
+"""
 import json
 import os
 import re
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-
-RUNNER_TEMP = Path(os.environ.get("RUNNER_TEMP", ""))
-REPORT_DIR = RUNNER_TEMP / "reports"
-
-
-def markdown_cell(value):
-    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-
-
-def outcome_label(outcome):
-    return {
-        "success": "Passed",
-        "failure": "Failed",
-        "cancelled": "Cancelled",
-        "skipped": "Skipped",
-    }.get(outcome, "Unknown")
-
-
-def secrets_report():
-    path = RUNNER_TEMP / "gitleaks.json"
-    if not path.is_file():
-        return ["Gitleaks did not produce a JSON report."]
-
-    findings = json.loads(path.read_text(encoding="utf-8"))
-    lines = [f"Findings: **{len(findings)}**."]
-    if findings:
-        lines.extend(
-            [
-                "",
-                "| Rule | File | Line | Commit |",
-                "|---|---|---:|---|",
-            ]
-        )
-        for finding in findings:
-            lines.append(
-                "| "
-                + " | ".join(
-                    markdown_cell(finding.get(key, ""))
-                    for key in ("RuleID", "File", "StartLine", "Commit")
-                )
-                + " |"
-            )
-        lines.extend(
-            [
-                "",
-                "The report intentionally omits matched values. Rotate any confirmed credential.",
-            ]
-        )
-    elif os.environ.get("OUTCOME") == "success":
-        lines.append("No secrets were detected in the scanned Git history.")
-    return lines
-
-
-def dependency_report():
-    path = RUNNER_TEMP / "audit.log"
-    if not path.is_file():
-        return ["NuGet audit output was not produced."]
-
-    matches = [
-        line.strip()
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if re.search(r"\bNU190[0-5]\b", line)
-    ]
-    if matches:
-        return ["NuGet audit findings:", "", *[f"- `{markdown_cell(line)}`" for line in matches]]
-    if os.environ.get("OUTCOME") == "success":
-        return ["Passed: no NuGet vulnerability or audit-data warnings were reported."]
-    return ["The NuGet audit failed; no NU1900-NU1905 details were found in its log."]
-
-
-def sast_report():
-    path = RUNNER_TEMP / "sast-alerts.tsv"
-    if not path.is_file():
-        return ["The CodeQL gate did not produce an alerts file."]
-
-    alerts = [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines() if line]
-    if not alerts and os.environ.get("OUTCOME") == "success":
-        return ["Passed: no open CodeQL alerts were found."]
-    if not alerts:
-        return ["The CodeQL gate failed without producing alert details."]
-
-    lines = ["Open CodeQL alerts:", "", "| Severity | Rule | Location |", "|---|---|---|"]
-    for fields in alerts:
-        severity, rule, location = (fields + ["", "", ""])[:3]
-        lines.append(
-            f"| {markdown_cell(severity)} | {markdown_cell(rule)} | {markdown_cell(location)} |"
-        )
-    return lines
-
-
-def unit_report():
-    path = RUNNER_TEMP / "unit.trx"
-    if not path.is_file():
-        return ["The unit test run did not produce a TRX report."]
-
-    root = ET.parse(path).getroot()
-    counters = next(
-        (element for element in root.iter() if element.tag.endswith("Counters")),
-        None,
-    )
-    if counters is None:
-        return ["The unit test TRX report contains no test counters."]
-
-    names = ("total", "passed", "failed", "notExecuted")
-    values = [f"{name}: {counters.attrib.get(name, '0')}" for name in names]
-    lines = ["Test results: " + ", ".join(values) + "."]
-    failures = [
-        element.attrib.get("testName", "Unnamed test")
-        for element in root.iter()
-        if element.tag.endswith("UnitTestResult") and element.attrib.get("outcome") == "Failed"
-    ]
-    if failures:
-        lines.extend(["", "Failed tests:", *[f"- {markdown_cell(name)}" for name in failures]])
-    return lines
-
-
-def api_report():
-    path = RUNNER_TEMP / "newman.json"
-    if not path.is_file():
-        return ["The API test run did not produce a Newman JSON report."]
-
-    result = json.loads(path.read_text(encoding="utf-8"))
-    run = result.get("run", {})
-    stats = run.get("stats", {})
-    assertions = stats.get("assertions", {})
-    requests = stats.get("requests", {})
-    lines = [
-        f"Requests: {requests.get('total', 0)} total, {requests.get('failed', 0)} failed.",
-        f"Assertions: {assertions.get('total', 0)} total, {assertions.get('failed', 0)} failed.",
-    ]
-    failures = run.get("failures", [])
-    if failures:
-        lines.extend(["", "Failure details:"])
-        for failure in failures:
-            source = failure.get("source") or {}
-            name = source.get("name") or failure.get("at") or "Unnamed failure"
-            error = failure.get("error") or {}
-            error_name = error.get("name") or "Assertion failed"
-            lines.append(f"- **{markdown_cell(name)}**: {markdown_cell(error_name)}")
-    return lines
-
-
-def overview_report():
-    needs = json.loads(os.environ.get("NEEDS", "{}"))
-    if not needs:
-        return ["No job results were provided."]
-
-    lines = ["| Job | Result |", "|---|---|"]
-    for name, result in needs.items():
-        lines.append(f"| {markdown_cell(name)} | {markdown_cell(result.get('result', 'unknown'))} |")
-    return lines
-
-
-REPORTS = {
-    "secrets": ("Secret Scan", secrets_report),
-    "dependencies": ("Dependency Scan", dependency_report),
-    "sast": ("SAST (CodeQL)", sast_report),
-    "unit": ("Unit Tests", unit_report),
-    "api": ("API Tests", api_report),
-    "overview": ("Pipeline Overview", overview_report),
+TEMP = Path(os.environ.get("RUNNER_TEMP", "."))
+OUTCOME = os.environ.get("OUTCOME", "")
+MAX_ITEMS = 10
+RAW_FILES = {
+    "secrets": ["gitleaks.json"],
+    "dependencies": ["audit.log"],
+    "sast": ["sast-alerts.tsv", "sarif/*.sarif"],
+    "unit": ["build.log", "unit.trx"],
+    "api": ["build.log", "api.log", "newman.json"],
+    "overview": [],
 }
 
 
-def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in REPORTS:
-        choices = ", ".join(REPORTS)
-        raise SystemExit(f"Usage: report.py <{choices}>")
+def read(name):
+    path = TEMP / name
+    return path.read_text(errors="replace") if path.exists() else ""
 
-    kind = sys.argv[1]
-    title, build_lines = REPORTS[kind]
-    outcome = os.environ.get("OUTCOME")
-    status = outcome_label(outcome) if outcome else "See job results"
-    content = "\n".join([f"# {title}", "", f"**Status:** {status}", "", *build_lines()]) + "\n"
 
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    (REPORT_DIR / f"{kind}.md").write_text(content, encoding="utf-8")
+def block(text, limit=600):
+    text = text.strip().replace("```", "'''")
+    if len(text) > limit:
+        text = text[:limit] + " ..."
+    return f"```\n{text}\n```"
 
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        with Path(summary_path).open("a", encoding="utf-8") as summary:
-            summary.write(content + "\n")
+
+def listing(items):
+    lines = [f"- {item}" for item in items[:MAX_ITEMS]]
+    if len(items) > MAX_ITEMS:
+        lines.append(f"- ...and {len(items) - MAX_ITEMS} more (see the step log)")
+    return "\n".join(lines)
+
+
+def failed(title, *details):
+    return "\n\n".join([f"### ❌ {title}", *[d for d in details if d]])
+
+
+def passed(text):
+    return f"✅ {text}"
+
+
+def not_run(title, log_name=""):
+    errors = sorted(set(re.findall(r"error [A-Z]+\d+: [^\[\n]+", read(log_name)))) if log_name else []
+    return failed(
+        f"{title} did not run",
+        "An earlier step failed. See the step log.",
+        listing([f"`{e.strip()}`" for e in errors]) if errors else "",
+    )
+
+
+def secrets():
+    report = read("gitleaks.json")
+    findings = json.loads(report) if report else []
+    if OUTCOME == "success":
+        return passed("**Secret scan:** no secrets found in the git history.")
+    if not findings:
+        return failed("Secret scan failed", "Gitleaks produced no findings list. See the step log.")
+    items = [f"`{f['RuleID']}` in `{f['File']}` line {f['StartLine']} (commit `{f['Commit'][:7]}`)" for f in findings]
+    return failed(
+        f"Secret scan: {len(findings)} finding(s)",
+        listing(items),
+        "**Next:** change the exposed secret. Removing it from the code does not remove it from history.",
+    )
+
+
+def dependencies():
+    if OUTCOME == "success":
+        return passed("**Dependency scan:** no known vulnerable NuGet packages.")
+    found = sorted(set(re.findall(r"error (NU\d+): ([^\[\n]+)", read("audit.log"))))
+    return failed(
+        "Dependency scan failed",
+        listing([f"`{code}` {text.strip()}" for code, text in found]) or "See the step log.",
+        "**Next:** update the package to a fixed version. NU1900 and NU1905 mean the check itself could not run.",
+    )
+
+
+def sast():
+    if OUTCOME == "success":
+        return passed("**SAST (CodeQL):** no open alerts.")
+    if OUTCOME == "skipped":
+        return not_run("SAST gate")
+    rows = [line.split("\t") for line in read("sast-alerts.tsv").splitlines() if line]
+    if not rows:
+        return failed("SAST gate failed", "Could not read the alerts. See the step log.")
+    items = [f"**{sev}** `{rule}` at `{where}`: {text} ([alert]({url}))" for sev, rule, where, text, url in rows]
+    return failed(
+        f"SAST: {len(rows)} open alert(s)",
+        listing(items),
+        "**Next:** fix the code, or dismiss a false positive under Security > Code scanning and rerun.",
+    )
+
+
+def unit():
+    if OUTCOME == "skipped":
+        return not_run("Unit tests", "build.log")
+    path = TEMP / "unit.trx"
+    if not path.exists():
+        return failed("Unit tests failed", "No test results were written. See the step log.")
+    ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+    root = ET.parse(path).getroot()
+    count = root.find(".//t:Counters", ns).attrib
+    total, ok = int(count["total"]), int(count["passed"])
+    if OUTCOME == "success":
+        return passed(f"**Unit tests:** {ok} of {total} passed.")
+    if total == 0:
+        return failed("Unit tests failed", "No tests were found.")
+    details = []
+    results = [r for r in root.findall(".//t:UnitTestResult", ns) if r.get("outcome") == "Failed"]
+    for result in results[:MAX_ITEMS]:
+        message = result.findtext(".//t:Message", "", ns)
+        trace = result.findtext(".//t:StackTrace", "", ns).strip().splitlines()
+        details.append(f"**{result.get('testName')}**\n\n" + block("\n".join([message, *trace[:3]])))
+    return failed(f"Unit tests: {len(results)} of {total} failed", *details)
+
+
+def api():
+    log = "\n".join(read("api.log").splitlines()[-25:])
+    log_part = "**Last lines of the API log**\n\n" + block(log, 3000) if log else ""
+    report = read("newman.json")
+    if re.search(r"error [A-Z]+\d+:", read("build.log")):
+        return not_run("API tests", "build.log")
+    if OUTCOME == "skipped" or not report:
+        return failed("API tests did not complete", "See the step log.", log_part)
+    run = json.loads(report)["run"]
+    checks = run["stats"]["assertions"]
+    if OUTCOME == "success":
+        return passed(f"**API tests:** {checks['total']} assertions passed in {run['stats']['requests']['total']} requests.")
+    items = []
+    for failure in run["failures"]:
+        error = failure.get("error", {})
+        name = (failure.get("source") or {}).get("name", "unknown request")
+        items.append(f"**{name}**: {error.get('test') or error.get('name', 'error')}\n  `{error.get('message', '')[:300]}`")
+    return failed(f"API tests: {len(items)} failure(s), {checks['total']} assertions run", listing(items), log_part)
+
+
+def overview():
+    icons = {"success": "✅ passed", "failure": "❌ failed", "skipped": "⏭️ skipped", "cancelled": "⚪ cancelled"}
+    names = {
+        "secret-scan": "Secret scan",
+        "dependency-scan": "Dependency scan",
+        "sast": "SAST (CodeQL)",
+        "unit-tests": "Unit tests",
+        "api-tests": "API tests",
+    }
+    needs = json.loads(os.environ["NEEDS"])
+    rows = [f"| {label} | {icons[needs[job]['result']]} |" for job, label in names.items()]
+    return "\n".join(["## Pipeline overview", "", "| Job | Result |", "|---|---|", *rows])
 
 
 if __name__ == "__main__":
-    main()
+    kind = sys.argv[1]
+    reports = TEMP / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    # Copy first, so the raw output is kept even if building the summary fails.
+    for pattern in RAW_FILES[kind]:
+        for source in TEMP.glob(pattern):
+            shutil.copy(source, reports / source.name)
+
+    text = {f.__name__: f for f in (secrets, dependencies, sast, unit, api, overview)}[kind]()
+    (reports / f"{kind}.md").write_text(text + "\n", encoding="utf-8")
+    with open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/stdout"), "a", encoding="utf-8") as summary:
+        summary.write(text + "\n")

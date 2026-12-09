@@ -1,15 +1,26 @@
-CREATE TABLE movies (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    title VARCHAR(200) NOT NULL,
-    director VARCHAR(150) NOT NULL,
-    release_year INT NOT NULL,
-    CONSTRAINT chk_release_year CHECK (release_year >= 1888)
+create table movies
+(
+    id           int auto_increment
+        primary key,
+    title        varchar(200) not null,
+    director     varchar(150) not null,
+    release_year int          not null,
+    constraint chk_release_year
+        check (`release_year` >= 1888)
 );
 
-CREATE TABLE users (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    username VARCHAR(50) NOT NULL,
-    password_hash VARCHAR(512) NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT username UNIQUE (username)
+create table users
+(
+    id            int auto_increment
+        primary key,
+    username      varchar(50)                         not null,
+    password_hash varchar(512)                        not null,
+    created_at    timestamp default CURRENT_TIMESTAMP not null,
+    constraint username
+        unique (username)
 );
+
+INSERT INTO movies (title, director, release_year) VALUES ('Interstellar', 'Christopher Nolan', 2014);
+INSERT INTO movies (title, director, release_year) VALUES ('The Matrix', 'The Wachowskis', 1999);
+INSERT INTO movies (title, director, release_year) VALUES ('Inception', 'Christopher Nolan', 2010);
+INSERT INTO movies (title, director, release_year) VALUES ('The last samurai', 'Edward Zwick', 2003);
